@@ -1,0 +1,327 @@
+diff -ruN a/backend/config/index.js b/backend/config/index.js
+--- a/backend/config/index.js	2026-11-05 13:44:17.000000000 +0000
++++ b/backend/config/index.js	2026-11-25 10:47:41.000000000 +0000
+@@ -48,6 +48,7 @@
+     apiMax: int(process.env.API_RATE_LIMIT_MAX, 100),
+     loginMax: int(process.env.LOGIN_RATE_LIMIT_MAX, 5),
+     orderMax: int(process.env.ORDER_RATE_LIMIT_MAX, 10), // public order creation: 10 / 15 min / IP
++    trackMax: int(process.env.TRACK_RATE_LIMIT_MAX, 10), // public order tracking: 10 / 15 min / IP (blocks guessing)
+   },
+ 
+   // Delivery pricing. The BACKEND decides the delivery fee (the shop only displays it).
+diff -ruN a/backend/controllers/orderController.js b/backend/controllers/orderController.js
+--- a/backend/controllers/orderController.js	2026-11-05 13:44:17.000000000 +0000
++++ b/backend/controllers/orderController.js	2026-11-30 21:18:42.000000000 +0000
+@@ -2,6 +2,7 @@
+ const ApiError = require('../utils/ApiError');
+ const Order = require('../models/Order');
+ const orderService = require('../services/orderService');
++const crypto = require('crypto');
+ 
+ const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ 
+@@ -37,6 +38,41 @@
+   });
+ });
+ 
++// Reduces any way of writing a phone number to the subscriber number, so the SAME line always matches itself:
++//   "0739652583", "+213 739 65 25 83", "00213739652583", "213739652583", "+213 (0) 739 65 25 83", "739652583"  ->  "739652583"
++// Orders reach the database in several ways (the website, the mobile app, older versions, manual edits), so the stored
++// phone is not always in the exact format the validators produce today. The WHOLE number must still be identical.
++const phoneKey = (raw) => {
++  let d = String(raw === undefined || raw === null ? '' : raw).replace(/\D/g, ''); // digits only
++  if (d.startsWith('00')) d = d.slice(2); // international prefix 00
++  if (d.startsWith('213')) d = d.slice(3); // Algeria country code
++  else if (d.startsWith('0')) d = d.slice(1); // national trunk prefix
++  return d.replace(/^0+/, ''); // the "(0)" some people keep after +213
++};
++
++// Compares two phone numbers without leaking (through timing) how many leading characters matched.
++const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
++const samePhone = (a, b) => {
++  const ka = phoneKey(a);
++  const kb = phoneKey(b);
++  return crypto.timingSafeEqual(sha(ka), sha(kb)) && ka.length > 0;
++};
++
++const NOT_FOUND = 'We could not find an order matching those details.';
++
++// POST /api/orders/track   (public, strictly rate limited)
++// Both the order number and the phone number of the order must match. A wrong number and an unknown order give
++// the SAME answer, so nobody can find out which order numbers exist. Never returns the phone or the address.
++// The 404 carries code "ORDER_NOT_FOUND" so a client can tell it apart from "this server has no such route".
++exports.track = asyncHandler(async (req, res) => {
++  const { orderNumber, phone } = req.body;
++  const order = await Order.findOne({ orderNumber });
++  const phoneMatches = samePhone(phone, order && order.customer ? order.customer.phone : '0000000000'); // always compare
++  res.set('Cache-Control', 'no-store');
++  if (!order || !phoneMatches) return res.status(404).json({ success: false, code: 'ORDER_NOT_FOUND', message: NOT_FOUND });
++  res.json({ success: true, data: { ...publicView(order), updatedAt: order.updatedAt } });
++});
++
+ // GET /api/orders   (admin)
+ exports.list = asyncHandler(async (req, res) => {
+   const q = req.query;
+diff -ruN a/backend/middleware/orderValidators.js b/backend/middleware/orderValidators.js
+--- a/backend/middleware/orderValidators.js	2026-11-05 13:44:17.000000000 +0000
++++ b/backend/middleware/orderValidators.js	2026-11-25 10:47:41.000000000 +0000
+@@ -51,6 +51,19 @@
+   body('idempotencyKey').isString().withMessage('idempotencyKey is required.').bail().trim().matches(KEY_REGEX).withMessage('idempotencyKey is invalid.'),
+ ];
+ 
++// Public tracking: the customer proves they placed the order with the order number AND the phone number used at checkout.
++const ORDER_NUMBER_REGEX = /^VEL-\d{6}-[A-Z2-9]{6}$/; // same format as generateOrderNumber() in orderService.js
++const trackOrderRules = [
++  body('orderNumber')
++    .isString().withMessage('Order number must be text.').bail()
++    .trim().toUpperCase()
++    .matches(ORDER_NUMBER_REGEX).withMessage('Enter your order number, for example VEL-261105-K7P2QX.'),
++  body('phone')
++    .isString().withMessage('Phone number must be text.').bail()
++    .customSanitizer(normalizePhone)
++    .custom(phoneOk).withMessage('Enter the phone number you used at checkout, for example 0550 12 34 56.'),
++];
++
+ const orderIdParam = [param('id').custom((v) => MONGO_ID_REGEX.test(v)).withMessage('Invalid order id.')];
+ 
+ const orderStatusRules = [
+@@ -64,4 +77,4 @@
+   query('limit').optional().isInt({ min: 1, max: 100 }).withMessage('limit must be between 1 and 100.'),
+ ];
+ 
+-module.exports = { createOrderRules, orderIdParam, orderStatusRules, orderListRules, normalizePhone };
++module.exports = { createOrderRules, trackOrderRules, orderIdParam, orderStatusRules, orderListRules, normalizePhone };
+diff -ruN a/backend/middleware/rateLimiters.js b/backend/middleware/rateLimiters.js
+--- a/backend/middleware/rateLimiters.js	2026-11-05 13:44:17.000000000 +0000
++++ b/backend/middleware/rateLimiters.js	2026-11-25 10:47:41.000000000 +0000
+@@ -24,5 +24,7 @@
+     loginLimiter: build({ windowMs: rl.windowMs, max: rl.loginMax, message: 'Too many login attempts. Please try again in 15 minutes.' }),
+     // Public order creation: 10 orders / 15 minutes per IP (falls back to 10 if a caller does not pass orderMax)
+     orderLimiter: build({ windowMs: rl.windowMs, max: rl.orderMax || 10, message: 'Too many order attempts. Please try again in a few minutes.' }),
++    // Public order tracking: 10 lookups / 15 minutes per IP, so order numbers cannot be guessed in bulk
++    trackLimiter: build({ windowMs: rl.windowMs, max: rl.trackMax || 10, message: 'Too many tracking attempts. Please try again in a few minutes.' }),
+   };
+ };
+\ No newline at end of file
+diff -ruN a/backend/routes/orderRoutes.js b/backend/routes/orderRoutes.js
+--- a/backend/routes/orderRoutes.js	2026-11-05 13:44:17.000000000 +0000
++++ b/backend/routes/orderRoutes.js	2026-11-25 10:47:41.000000000 +0000
+@@ -10,6 +10,9 @@
+   // Public (guest checkout), with its own stricter rate limit
+   router.post('/', limiters.orderLimiter, v.createOrderRules, validate, ctrl.create);
+ 
++  // Public order tracking (order number + phone number must both match), with its own strict rate limit
++  router.post('/track', limiters.trackLimiter, v.trackOrderRules, validate, ctrl.track);
++
+   // Admin only: valid JWT (authenticate) AND administrator role (requireAdmin)
+   router.get('/', authenticate, requireAdmin, v.orderListRules, validate, ctrl.list);
+   router.get('/:id', authenticate, requireAdmin, v.orderIdParam, validate, ctrl.getOne);
+diff -ruN a/backend/tests/track.test.js b/backend/tests/track.test.js
+--- a/backend/tests/track.test.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/tests/track.test.js	2026-11-30 21:18:42.000000000 +0000
+@@ -0,0 +1,205 @@
++// Public order tracking tests (POST /api/orders/track). Same setup as orders.test.js:
++// needs TEST_MONGODB_URI (a SEPARATE database whose name contains "test"). It erases that database.
++const { test, before, after, describe } = require('node:test');
++const assert = require('node:assert/strict');
++const crypto = require('crypto');
++const request = require('supertest');
++const mongoose = require('mongoose');
++
++const { config } = require('../config');
++const TEST_URI = process.env.TEST_MONGODB_URI;
++const dbNameOk = TEST_URI && /test/i.test(new URL(TEST_URI.replace('mongodb+srv://', 'mongodb://')).pathname);
++if (!TEST_URI || !dbNameOk) {
++  console.log('Skipping tracking tests: set TEST_MONGODB_URI to a database whose name contains "test".');
++  process.exit(0);
++}
++config.jwt.secret = config.jwt.secret || 'test-secret-test-secret-test-secret-123456';
++
++const { connectDB } = require('../config/db');
++const { createApp } = require('../app');
++const User = require('../models/User');
++const Product = require('../models/Product');
++const Order = require('../models/Order');
++
++const roomy = { windowMs: 15 * 60 * 1000, apiMax: 10000, loginMax: 10000, orderMax: 10000, trackMax: 10000 };
++const ADMIN = { name: 'Test Admin', email: 'admin@velora.test', password: 'AdminPass12345' };
++const CUST = { fullName: 'Amina Benali', phone: '0550 12 34 56', city: 'Alger', address: '12 rue Didouche Mourad, Alger-Centre' };
++const NOT_FOUND = 'We could not find an order matching those details.';
++
++let app, orderNumber;
++const track = (body, agent = app) => request(agent).post('/api/orders/track').send(body);
++
++before(async () => {
++  await connectDB(TEST_URI);
++  await mongoose.connection.dropDatabase();
++  await Promise.all([User.init(), Product.init(), Order.init()]);
++  app = createApp({ rateLimit: roomy });
++  await User.create({ ...ADMIN, passwordHash: await User.hashPassword(ADMIN.password), role: 'admin' });
++  await Product.create({
++    slug: 'track-a', name: 'Test track-a', brand: 'Velora', description: 'A fragrance used by the tracking tests.',
++    price: 10000, category: 'Eau de parfum', stock: 100, gender: 'Unisex', family: 'Woody',
++  });
++  const res = await request(app).post('/api/orders').send({
++    customer: CUST, items: [{ productId: 'track-a', quantity: 1 }], idempotencyKey: crypto.randomUUID(),
++  });
++  assert.equal(res.status, 201);
++  orderNumber = res.body.data.orderNumber;
++});
++after(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); });
++
++describe('Tracking an order (public)', () => {
++  test('order number + the phone used at checkout -> 200 with the public view', async () => {
++    const res = await track({ orderNumber, phone: '0550123456' });
++    assert.equal(res.status, 200);
++    assert.equal(res.body.success, true);
++    assert.equal(res.body.data.orderNumber, orderNumber);
++    assert.equal(res.body.data.status, 'pending');
++    assert.equal(res.body.data.paymentMethod, 'cash_on_delivery');
++    assert.equal(res.body.data.items.length, 1);
++    assert.equal(res.body.data.total, 10600); // 10 000 + 600 delivery, calculated by the server
++    assert.ok(res.body.data.createdAt && res.body.data.updatedAt);
++  });
++
++  test('the phone may be written in any accepted format, the order number in any case', async () => {
++    for (const phone of ['0550 12 34 56', '+213 550 12 34 56', '00213550123456', '(0550) 12-34-56']) {
++      const res = await track({ orderNumber: orderNumber.toLowerCase(), phone });
++      assert.equal(res.status, 200, phone);
++    }
++    assert.equal((await track({ orderNumber: `  ${orderNumber}  `, phone: CUST.phone })).status, 200);
++  });
++
++  test('never returns the phone number, the address, ids or the idempotency key', async () => {
++    const res = await track({ orderNumber, phone: CUST.phone });
++    const raw = JSON.stringify(res.body);
++    assert.ok(!raw.includes('0550123456'));
++    assert.ok(!raw.includes('Didouche'));
++    assert.ok(!/idempotency/i.test(raw));
++    assert.equal(res.body.data._id, undefined);
++    assert.equal(res.body.data.customer.phone, undefined);
++    assert.equal(res.body.data.customer.address, undefined);
++    assert.equal(res.headers['cache-control'], 'no-store');
++  });
++
++  test('a wrong phone number and an unknown order give the SAME 404 (no way to learn which orders exist)', async () => {
++    const wrongPhone = await track({ orderNumber, phone: '0661 00 00 00' });
++    const unknown = await track({ orderNumber: 'VEL-261105-ABCDEF', phone: CUST.phone });
++    assert.equal(wrongPhone.status, 404);
++    assert.equal(unknown.status, 404);
++    assert.deepEqual(wrongPhone.body, unknown.body);
++    assert.equal(wrongPhone.body.message, NOT_FOUND);
++    assert.equal(wrongPhone.body.code, 'ORDER_NOT_FOUND');
++    assert.equal(unknown.body.code, 'ORDER_NOT_FOUND');
++  });
++
++  test('a phone that only starts with / contains the right digits does not match', async () => {
++    assert.equal((await track({ orderNumber, phone: '055012345' })).status, 400); // too short: invalid phone
++    assert.equal((await track({ orderNumber, phone: '05501234567' })).status, 400); // too long
++    assert.equal((await track({ orderNumber, phone: '0550123457' })).status, 404); // valid format, wrong digit
++  });
++
++  test('malformed input -> 400 and nothing is looked up', async () => {
++    for (const body of [
++      {}, { orderNumber }, { phone: CUST.phone },
++      { orderNumber: 'hello', phone: CUST.phone },
++      { orderNumber: 'VEL-26110-ABCDEF', phone: CUST.phone },
++      { orderNumber: 'VEL-261105-ABCDE0', phone: CUST.phone }, // 0 is not in the order-number alphabet
++      { orderNumber, phone: 'abc' },
++      { orderNumber, phone: '' },
++    ]) {
++      const res = await track(body);
++      assert.equal(res.status, 400, JSON.stringify(body));
++    }
++  });
++
++  test('NoSQL operator injection is rejected', async () => {
++    for (const body of [
++      { orderNumber: { $ne: null }, phone: CUST.phone },
++      { orderNumber, phone: { $ne: null } },
++      { orderNumber: [orderNumber], phone: CUST.phone },
++      { orderNumber: { $regex: '.*' }, phone: { $regex: '.*' } },
++    ]) {
++      const res = await track(body);
++      assert.ok([400, 404].includes(res.status) && res.status !== 200, JSON.stringify(body));
++      assert.equal(res.body.success, false);
++    }
++  });
++
++  test('the status the administrator sets is what the customer sees', async () => {
++    const token = (await request(app).post('/api/auth/login').send({ email: ADMIN.email, password: ADMIN.password })).body.data.token;
++    const saved = await Order.findOne({ orderNumber });
++    const patch = await request(app).patch(`/api/orders/${saved._id}/status`).set('Authorization', `Bearer ${token}`).send({ status: 'confirmed' });
++    assert.equal(patch.status, 200);
++    const res = await track({ orderNumber, phone: CUST.phone });
++    assert.equal(res.body.data.status, 'confirmed');
++  });
++
++  test('the administrator order endpoints are still protected (no public listing, no public lookup by id)', async () => {
++    assert.equal((await request(app).get('/api/orders')).status, 401);
++    assert.equal((await request(app).get('/api/orders/track')).status, 401); // GET is not the tracking route
++    const saved = await Order.findOne({ orderNumber });
++    assert.equal((await request(app).get(`/api/orders/${saved._id}`)).status, 401);
++  });
++
++  test('GET is not accepted for tracking, so details never end up in a URL', async () => {
++    const res = await request(app).get('/api/orders/track').query({ orderNumber, phone: CUST.phone });
++    assert.equal(res.status, 401);
++  });
++});
++
++describe('Tracking orders whose phone was stored in another format', () => {
++  // Orders can reach the database in several ways (website, mobile app, older versions, manual edits), so the stored phone
++  // is not always what today's validators would produce. These documents are inserted directly, bypassing the API.
++  const stored = {
++    'VEL-261130-FMT2AA': '+213739652583',
++    'VEL-261130-FMT3AA': '213739652583',
++    'VEL-261130-FMT4AA': '00213739652583',
++    'VEL-261130-FMT5AA': '07 39 65 25 83',
++    'VEL-261130-FMT6AA': ' 0739652583 ',
++    'VEL-261130-FMT7AA': '739652583',
++    'VEL-261130-FMT8AA': '+213 (0) 739 65 25 83',
++  };
++  before(async () => {
++    const tpl = (await Order.findOne({ orderNumber }).lean());
++    for (const [num, phone] of Object.entries(stored)) {
++      const { _id, ...rest } = tpl;
++      await Order.collection.insertOne({ ...rest, orderNumber: num, idempotencyKey: `fixture-${num.toLowerCase()}-xxxxxxxxxx`, customer: { ...tpl.customer, phone } });
++    }
++  });
++
++  test('the same line matches whichever way it was stored or typed', async () => {
++    for (const num of Object.keys(stored)) {
++      for (const typed of ['0739652583', '0739 65 25 83', '+213 739 65 25 83', '00213739652583']) {
++        const res = await track({ orderNumber: num, phone: typed });
++        assert.equal(res.status, 200, `${num} stored as ${stored[num]} typed as ${typed}`);
++        assert.equal(res.body.data.orderNumber, num);
++      }
++    }
++  });
++
++  test('a different subscriber number still does not match, however it is written', async () => {
++    for (const num of Object.keys(stored)) {
++      for (const typed of ['0739652584', '0539652583', '0639652583', '+213 739 65 25 84']) {
++        const res = await track({ orderNumber: num, phone: typed });
++        assert.equal(res.status, 404, `${num} typed as ${typed}`);
++        assert.equal(res.body.code, 'ORDER_NOT_FOUND');
++      }
++    }
++  });
++
++  test('an order with no phone stored can never be matched', async () => {
++    const tpl = await Order.findOne({ orderNumber }).lean();
++    const { _id, ...rest } = tpl;
++    await Order.collection.insertOne({ ...rest, orderNumber: 'VEL-261130-NOPHNE', idempotencyKey: 'fixture-nophone-xxxxxxxxxxxx', customer: { fullName: 'X', city: 'Y' } });
++    assert.equal((await track({ orderNumber: 'VEL-261130-NOPHNE', phone: CUST.phone })).status, 404);
++  });
++});
++
++describe('Tracking rate limit', () => {
++  test('too many attempts from one IP -> 429 with Retry-After', async () => {
++    const strict = createApp({ rateLimit: { ...roomy, trackMax: 3 } });
++    for (let i = 0; i < 3; i += 1) assert.equal((await track({ orderNumber, phone: '0661 00 00 00' }, strict)).status, 404);
++    const blocked = await track({ orderNumber, phone: CUST.phone }, strict); // even the correct phone is blocked now
++    assert.equal(blocked.status, 429);
++    assert.ok(blocked.headers['retry-after']);
++  });
++});

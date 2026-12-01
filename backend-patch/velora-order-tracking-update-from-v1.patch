@@ -1,0 +1,120 @@
+diff -ruN a/backend/controllers/orderController.js b/backend/controllers/orderController.js
+--- a/backend/controllers/orderController.js	2026-11-30 21:28:52.309104691 +0000
++++ b/backend/controllers/orderController.js	2026-11-30 21:18:42.000000000 +0000
+@@ -3,7 +3,6 @@
+ const Order = require('../models/Order');
+ const orderService = require('../services/orderService');
+ const crypto = require('crypto');
+-const { normalizePhone } = require('../middleware/orderValidators');
+ 
+ const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ 
+@@ -39,19 +38,38 @@
+   });
+ });
+ 
++// Reduces any way of writing a phone number to the subscriber number, so the SAME line always matches itself:
++//   "0739652583", "+213 739 65 25 83", "00213739652583", "213739652583", "+213 (0) 739 65 25 83", "739652583"  ->  "739652583"
++// Orders reach the database in several ways (the website, the mobile app, older versions, manual edits), so the stored
++// phone is not always in the exact format the validators produce today. The WHOLE number must still be identical.
++const phoneKey = (raw) => {
++  let d = String(raw === undefined || raw === null ? '' : raw).replace(/\D/g, ''); // digits only
++  if (d.startsWith('00')) d = d.slice(2); // international prefix 00
++  if (d.startsWith('213')) d = d.slice(3); // Algeria country code
++  else if (d.startsWith('0')) d = d.slice(1); // national trunk prefix
++  return d.replace(/^0+/, ''); // the "(0)" some people keep after +213
++};
++
+ // Compares two phone numbers without leaking (through timing) how many leading characters matched.
+ const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
+-const samePhone = (a, b) => crypto.timingSafeEqual(sha(normalizePhone(a)), sha(normalizePhone(b)));
++const samePhone = (a, b) => {
++  const ka = phoneKey(a);
++  const kb = phoneKey(b);
++  return crypto.timingSafeEqual(sha(ka), sha(kb)) && ka.length > 0;
++};
++
++const NOT_FOUND = 'We could not find an order matching those details.';
+ 
+ // POST /api/orders/track   (public, strictly rate limited)
+ // Both the order number and the phone number of the order must match. A wrong number and an unknown order give
+ // the SAME answer, so nobody can find out which order numbers exist. Never returns the phone or the address.
++// The 404 carries code "ORDER_NOT_FOUND" so a client can tell it apart from "this server has no such route".
+ exports.track = asyncHandler(async (req, res) => {
+   const { orderNumber, phone } = req.body;
+   const order = await Order.findOne({ orderNumber });
+-  const phoneMatches = samePhone(phone, order ? order.customer.phone : '0000000000'); // always do the comparison
+-  if (!order || !phoneMatches) throw new ApiError(404, 'We could not find an order matching those details.');
++  const phoneMatches = samePhone(phone, order && order.customer ? order.customer.phone : '0000000000'); // always compare
+   res.set('Cache-Control', 'no-store');
++  if (!order || !phoneMatches) return res.status(404).json({ success: false, code: 'ORDER_NOT_FOUND', message: NOT_FOUND });
+   res.json({ success: true, data: { ...publicView(order), updatedAt: order.updatedAt } });
+ });
+ 
+diff -ruN a/backend/tests/track.test.js b/backend/tests/track.test.js
+--- a/backend/tests/track.test.js	2026-11-30 21:28:52.309628209 +0000
++++ b/backend/tests/track.test.js	2026-11-30 21:18:42.000000000 +0000
+@@ -87,6 +87,8 @@
+     assert.equal(unknown.status, 404);
+     assert.deepEqual(wrongPhone.body, unknown.body);
+     assert.equal(wrongPhone.body.message, NOT_FOUND);
++    assert.equal(wrongPhone.body.code, 'ORDER_NOT_FOUND');
++    assert.equal(unknown.body.code, 'ORDER_NOT_FOUND');
+   });
+ 
+   test('a phone that only starts with / contains the right digits does not match', async () => {
+@@ -144,6 +146,54 @@
+   });
+ });
+ 
++describe('Tracking orders whose phone was stored in another format', () => {
++  // Orders can reach the database in several ways (website, mobile app, older versions, manual edits), so the stored phone
++  // is not always what today's validators would produce. These documents are inserted directly, bypassing the API.
++  const stored = {
++    'VEL-261130-FMT2AA': '+213739652583',
++    'VEL-261130-FMT3AA': '213739652583',
++    'VEL-261130-FMT4AA': '00213739652583',
++    'VEL-261130-FMT5AA': '07 39 65 25 83',
++    'VEL-261130-FMT6AA': ' 0739652583 ',
++    'VEL-261130-FMT7AA': '739652583',
++    'VEL-261130-FMT8AA': '+213 (0) 739 65 25 83',
++  };
++  before(async () => {
++    const tpl = (await Order.findOne({ orderNumber }).lean());
++    for (const [num, phone] of Object.entries(stored)) {
++      const { _id, ...rest } = tpl;
++      await Order.collection.insertOne({ ...rest, orderNumber: num, idempotencyKey: `fixture-${num.toLowerCase()}-xxxxxxxxxx`, customer: { ...tpl.customer, phone } });
++    }
++  });
++
++  test('the same line matches whichever way it was stored or typed', async () => {
++    for (const num of Object.keys(stored)) {
++      for (const typed of ['0739652583', '0739 65 25 83', '+213 739 65 25 83', '00213739652583']) {
++        const res = await track({ orderNumber: num, phone: typed });
++        assert.equal(res.status, 200, `${num} stored as ${stored[num]} typed as ${typed}`);
++        assert.equal(res.body.data.orderNumber, num);
++      }
++    }
++  });
++
++  test('a different subscriber number still does not match, however it is written', async () => {
++    for (const num of Object.keys(stored)) {
++      for (const typed of ['0739652584', '0539652583', '0639652583', '+213 739 65 25 84']) {
++        const res = await track({ orderNumber: num, phone: typed });
++        assert.equal(res.status, 404, `${num} typed as ${typed}`);
++        assert.equal(res.body.code, 'ORDER_NOT_FOUND');
++      }
++    }
++  });
++
++  test('an order with no phone stored can never be matched', async () => {
++    const tpl = await Order.findOne({ orderNumber }).lean();
++    const { _id, ...rest } = tpl;
++    await Order.collection.insertOne({ ...rest, orderNumber: 'VEL-261130-NOPHNE', idempotencyKey: 'fixture-nophone-xxxxxxxxxxxx', customer: { fullName: 'X', city: 'Y' } });
++    assert.equal((await track({ orderNumber: 'VEL-261130-NOPHNE', phone: CUST.phone })).status, 404);
++  });
++});
++
+ describe('Tracking rate limit', () => {
+   test('too many attempts from one IP -> 429 with Retry-After', async () => {
+     const strict = createApp({ rateLimit: { ...roomy, trackMax: 3 } });

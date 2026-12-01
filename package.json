@@ -1,0 +1,52 @@
+{
+  "name": "velora-mobile",
+  "version": "1.0.1",
+  "main": "expo-router/entry",
+  "dependencies": {
+    "@expo-google-fonts/cormorant-garamond": "^0.4.1",
+    "@expo-google-fonts/inter": "^0.4.2",
+    "@expo-google-fonts/pinyon-script": "^0.4.1",
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "expo": "~58.0.26",
+    "expo-build-properties": "~58.0.12",
+    "expo-clipboard": "~58.0.4",
+    "expo-constants": "~58.0.16",
+    "expo-crypto": "~58.0.8",
+    "expo-font": "~58.0.12",
+    "expo-haptics": "~58.0.8",
+    "expo-image": "~58.0.18",
+    "expo-linear-gradient": "~58.0.4",
+    "expo-linking": "~58.0.17",
+    "expo-router": "~58.0.32",
+    "expo-splash-screen": "~58.0.14",
+    "expo-status-bar": "~58.0.5",
+    "lucide-react-native": "^1.80.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.30.1",
+    "react-native-svg": "15.16.0"
+  },
+  "devDependencies": {
+    "@types/react": "~19.3.0",
+    "eslint": "^9.39.5",
+    "eslint-config-expo": "^58.0.4",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3"
+  },
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "start:clear": "expo start --clear",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/logic.test.ts tests/tracking.test.ts",
+    "doctor": "expo-doctor",
+    "gen:images": "node scripts/generate-image-map.mjs",
+    "test:integration": "node --import tsx --test tests/api.integration.test.ts",
+    "lint": "expo lint",
+    "test:legacy": "node --import tsx --test tests/legacy-backend.test.ts"
+  },
+  "private": true,
+  "description": "Velora \u2014 React Native (Expo) mobile app for the Velora perfume store. WAMD university project."
+}
